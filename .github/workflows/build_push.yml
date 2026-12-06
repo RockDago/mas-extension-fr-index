@@ -2,6 +2,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - master
@@ -102,7 +103,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: "individual-apks"
-          path: "**/*.apk"
+          path: "src/**/build/outputs/apk/release/*.apk"
+          if-no-files-found: error
           retention-days: 1
 
       - name: Clean up CI files
