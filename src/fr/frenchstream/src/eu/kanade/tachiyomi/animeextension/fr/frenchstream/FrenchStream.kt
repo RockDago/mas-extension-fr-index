@@ -27,6 +27,7 @@ import extensionsfr.utils.Extractor
 import extensionsfr.utils.LazyMutable
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -168,7 +169,8 @@ class FrenchStream : AnimeDomainSource() {
         val elements = document.select("div#dle-content div.short")
         val animeList = elements.mapNotNull { element ->
             val linkEl = element.selectFirst("a.short-poster") ?: element.selectFirst("a[href]")
-            val href = linkEl?.attr("href") ?: return@mapNotNull null
+                ?: return@mapNotNull null
+            val pageUrl = linkEl.absUrl("href").toHttpUrlOrNull() ?: return@mapNotNull null
             val titleText = element.selectFirst("div.short-title")?.text()
                 ?: linkEl.attr("alt").takeIf { it.isNotBlank() }
                 ?: linkEl.text().takeIf { it.isNotBlank() }
@@ -180,8 +182,7 @@ class FrenchStream : AnimeDomainSource() {
             SAnime.create().apply {
                 title = titleText.trim()
                 thumbnail_url = imgUrl
-                val cleanUrl = href.toHttpUrlOrNull()?.encodedPath ?: href
-                setUrlWithoutDomain(cleanUrl)
+                url = pageUrl.pathWithQuery()
                 fetch_type = FetchType.Episodes
             }
         }
@@ -219,16 +220,23 @@ class FrenchStream : AnimeDomainSource() {
     // ============================== Episodes ==============================
 
     override fun episodeListParse(response: Response): List<SEpisode> {
+        val pageUrl = response.request.url
         val document = response.asJsoup()
         val episodeList = mutableListOf<SEpisode>()
 
-        val filmData = document.selectFirst("#film-data, div[data-newsid]:has(.f-player), div[id*=film]")
-        val serieData = document.selectFirst("#serie-data, div[data-newsid]:has(.player-serie), div[id*=serie]")
-        val anyNewsId = document.selectFirst("[data-newsid]")?.attr("data-newsid")
-            ?: document.selectFirst("input[name=news_id]")?.attr("value")
+        val serieData = document.selectFirst("#serie-data")
+            ?: document.selectFirst("div[data-newsid]:has(.player-serie)")
+        val filmData = document.selectFirst("#film-data")
+            ?: document.selectFirst("div[data-newsid]:has(.f-player)")
+        val newsId = sequenceOf(
+            serieData?.attr("data-newsid"),
+            filmData?.attr("data-newsid"),
+            pageUrl.queryParameter("newsid"),
+            document.selectFirst("[data-newsid]")?.attr("data-newsid"),
+            document.selectFirst("input[name=news_id]")?.attr("value"),
+        ).filterNotNull().firstOrNull { it.toLongOrNull() != null }
 
-        if (filmData != null || (serieData == null && anyNewsId != null)) {
-            val newsId = filmData?.attr("data-newsid")?.ifBlank { null } ?: anyNewsId ?: ""
+        if (newsId != null && serieData == null) {
             val apiUrl = "$baseUrl/engine/ajax/film_api.php?id=$newsId"
             val apiRes = try {
                 client.newCall(GET(apiUrl, headers)).execute().body.string()
@@ -288,8 +296,7 @@ class FrenchStream : AnimeDomainSource() {
                     }
                 }
             }
-        } else if (serieData != null) {
-            val newsId = serieData.attr("data-newsid").ifBlank { anyNewsId ?: "" }
+        } else if (newsId != null) {
             val epUrl = "$baseUrl/ep-data.php?id=$newsId&format=js"
             val epRes = try {
                 client.newCall(GET(epUrl, headers)).execute().body.string()
@@ -373,7 +380,7 @@ class FrenchStream : AnimeDomainSource() {
 
         // Fallback: If no episodes were extracted from APIs, check for iframes on the page
         if (episodeList.isEmpty()) {
-            val iframes = document.select("iframe[src]").map { it.attr("src") }.filter { it.startsWith("http") }
+            val iframes = iframeUrls(document)
             if (iframes.isNotEmpty()) {
                 episodeList.add(
                     SEpisode.create().apply {
@@ -387,7 +394,7 @@ class FrenchStream : AnimeDomainSource() {
                     SEpisode.create().apply {
                         name = "Épisode complet"
                         episode_number = 1F
-                        url = response.request.url.encodedPath
+                        url = pageUrl.pathWithQuery()
                     }
                 )
             }
@@ -396,14 +403,21 @@ class FrenchStream : AnimeDomainSource() {
         return episodeList.sortedBy { it.episode_number }
     }
 
+    private fun HttpUrl.pathWithQuery(): String = encodedPath + (encodedQuery?.let { "?$it" } ?: "")
+
+    private fun iframeUrls(document: Document): List<String> = document.select("iframe[src]")
+        .filter { it.attr("src").isNotBlank() }
+        .mapNotNull { it.absUrl("src").toHttpUrlOrNull()?.toString() }
+        .distinct()
+
     // ============================ Video Links =============================
 
     override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
-        val entries = if (episode.url.startsWith("/")) {
-            val targetUrl = if (episode.url.startsWith("http")) episode.url else "$baseUrl${episode.url}"
+        val entries = if (episode.url.startsWith("/") && !episode.url.startsWith("//")) {
             try {
-                val doc = client.newCall(GET(targetUrl, headers)).execute().asJsoup()
-                doc.select("iframe[src]").map { it.attr("src") }.filter { it.startsWith("http") }
+                client.newCall(GET("$baseUrl${episode.url}", headers)).execute().use { response ->
+                    if (response.isSuccessful) iframeUrls(response.asJsoup()) else emptyList()
+                }
             } catch (_: Exception) {
                 emptyList()
             }
@@ -418,12 +432,12 @@ class FrenchStream : AnimeDomainSource() {
             } else {
                 guessHosterName(entry) to entry
             }
-            if (url.isNotBlank()) {
-                Hoster(
-                    hosterUrl = url,
-                    hosterName = name,
-                )
-            } else null
+            val playerUrl = url.trim().let { if (it.startsWith("//")) "https:$it" else it }
+                .toHttpUrlOrNull() ?: return@mapNotNull null
+            Hoster(
+                hosterUrl = playerUrl.toString(),
+                hosterName = name,
+            )
         }
 
         val prefVoice = preferences.getString(PREF_VOICES_KEY, PREF_VOICES_DEFAULT) ?: PREF_VOICES_DEFAULT
