@@ -224,184 +224,137 @@ class FrenchStream : AnimeDomainSource() {
         val document = response.asJsoup()
         val episodeList = mutableListOf<SEpisode>()
 
-        val serieData = document.selectFirst("#serie-data")
-            ?: document.selectFirst("div[data-newsid]:has(.player-serie)")
-        val filmData = document.selectFirst("#film-data")
-            ?: document.selectFirst("div[data-newsid]:has(.f-player)")
-        val newsId = sequenceOf(
-            serieData?.attr("data-newsid"),
-            filmData?.attr("data-newsid"),
-            pageUrl.queryParameter("newsid"),
-            document.selectFirst("[data-newsid]")?.attr("data-newsid"),
-            document.selectFirst("input[name=news_id]")?.attr("value"),
-        ).filterNotNull().firstOrNull { it.toLongOrNull() != null }
+        // Store a single page URL so clients can normalize it without dropping any players.
+        val serieData = seriesDataElement(document)
+        val filmData = filmDataElement(document)
+        val newsId = newsId(document, pageUrl, serieData ?: filmData)
 
         if (newsId != null && serieData == null) {
-            val apiUrl = "$baseUrl/engine/ajax/film_api.php?id=$newsId"
-            val apiRes = try {
-                client.newCall(GET(apiUrl, headers)).execute().body.string()
-            } catch (_: Exception) {
-                ""
-            }
-
-            if (apiRes.isNotBlank()) {
-                val json = try { JSONObject(apiRes) } catch (_: Exception) { null }
-                val players = json?.optJSONObject("players")
-
-                if (players != null) {
-                    val vfUrls = mutableListOf<String>()
-                    val vostfrUrls = mutableListOf<String>()
-
-                    for (key in players.keys()) {
-                        if (key == "premium") continue
-                        val pData = players.optJSONObject(key) ?: continue
-                        val hosterName = mapPlayerKeyToName(key)
-                        val vfUrl = pData.optString("vff").ifBlank {
-                            pData.optString("vf").ifBlank {
-                                pData.optString("default").ifBlank {
-                                    pData.optString("vfq")
-                                }
-                            }
-                        }
-                        if (vfUrl.isNotBlank()) vfUrls.add("(VF) $hosterName|$vfUrl")
-
-                        val vostfrUrl = pData.optString("vostfr")
-                        if (vostfrUrl.isNotBlank()) vostfrUrls.add("(VOSTFR) $hosterName|$vostfrUrl")
-                    }
-
-                    val allMovieUrls = mutableListOf<String>()
-                    val prefVoice = preferences.getString(PREF_VOICES_KEY, PREF_VOICES_DEFAULT) ?: PREF_VOICES_DEFAULT
-                    if (prefVoice == "vostfr") {
-                        allMovieUrls.addAll(vostfrUrls)
-                        allMovieUrls.addAll(vfUrls)
-                    } else {
-                        allMovieUrls.addAll(vfUrls)
-                        allMovieUrls.addAll(vostfrUrls)
-                    }
-
-                    if (allMovieUrls.isNotEmpty()) {
-                        episodeList.add(
-                            SEpisode.create().apply {
-                                name = "Film complet"
-                                episode_number = 1F
-                                scanlator = when {
-                                    vfUrls.isNotEmpty() && vostfrUrls.isNotEmpty() -> "VF & VOSTFR"
-                                    vfUrls.isNotEmpty() -> "VF"
-                                    vostfrUrls.isNotEmpty() -> "VOSTFR"
-                                    else -> null
-                                }
-                                url = allMovieUrls.joinToString(",")
-                            }
-                        )
-                    }
-                }
+            val hosters = movieHosters(pageUrl, newsId)
+            if (filmData != null || hosters.isNotEmpty()) {
+                episodeList.add(
+                    SEpisode.create().apply {
+                        name = MOVIE_EPISODE_NAME
+                        episode_number = 1F
+                        scanlator = hosterLanguages(hosters)
+                        url = pageUrl.pathWithQuery()
+                    },
+                )
             }
         } else if (newsId != null) {
-            val epUrl = "$baseUrl/ep-data.php?id=$newsId&format=js"
-            val epRes = try {
-                client.newCall(GET(epUrl, headers)).execute().body.string()
-            } catch (_: Exception) {
-                ""
-            }
+            val data = seriesPlayerData(pageUrl, newsId)
+            if (data != null) {
+                val keys = sequenceOf("vf", "vostfr")
+                    .mapNotNull { data.optJSONObject(it) }
+                    .flatMap { it.keys().asSequence() }
+                    .distinct()
+                    .filter { it.toIntOrNull() != null }
 
-            if (epRes.isNotBlank()) {
-                val json = try { JSONObject(epRes) } catch (_: Exception) { null }
-                val vfObj = json?.optJSONObject("vf")
-                val vostfrObj = json?.optJSONObject("vostfr")
-
-                if (vfObj != null || vostfrObj != null) {
-                    val allKeys = mutableSetOf<String>()
-                    vfObj?.keys()?.forEach { allKeys.add(it) }
-                    vostfrObj?.keys()?.forEach { allKeys.add(it) }
-
-                    val sortedEpKeys = allKeys
-                        .filter { it.toIntOrNull() != null }
-                        .sortedBy { it.toIntOrNull() ?: 0 }
-
-                    val prefVoice = preferences.getString(PREF_VOICES_KEY, PREF_VOICES_DEFAULT) ?: PREF_VOICES_DEFAULT
-
-                    for (epKey in sortedEpKeys) {
-                        val vfUrls = mutableListOf<String>()
-                        val vostfrUrls = mutableListOf<String>()
-
-                        val vfData = vfObj?.optJSONObject(epKey)
-                        if (vfData != null) {
-                            for (pKey in vfData.keys()) {
-                                if (pKey == "premium") continue
-                                val u = vfData.optString(pKey)
-                                if (u.isNotBlank()) {
-                                    val hosterName = mapPlayerKeyToName(pKey)
-                                    vfUrls.add("(VF) $hosterName|$u")
-                                }
-                            }
-                        }
-
-                        val vostfrData = vostfrObj?.optJSONObject(epKey)
-                        if (vostfrData != null) {
-                            for (pKey in vostfrData.keys()) {
-                                if (pKey == "premium") continue
-                                val u = vostfrData.optString(pKey)
-                                if (u.isNotBlank()) {
-                                    val hosterName = mapPlayerKeyToName(pKey)
-                                    vostfrUrls.add("(VOSTFR) $hosterName|$u")
-                                }
-                            }
-                        }
-
-                        val epUrls = mutableListOf<String>()
-                        if (prefVoice == "vostfr") {
-                            epUrls.addAll(vostfrUrls)
-                            epUrls.addAll(vfUrls)
-                        } else {
-                            epUrls.addAll(vfUrls)
-                            epUrls.addAll(vostfrUrls)
-                        }
-
-                        if (epUrls.isNotEmpty()) {
-                            val epNum = epKey.toFloatOrNull() ?: 0F
-                            episodeList.add(
-                                SEpisode.create().apply {
-                                    name = "Épisode $epKey"
-                                    episode_number = epNum
-                                    scanlator = when {
-                                        vfUrls.isNotEmpty() && vostfrUrls.isNotEmpty() -> "VF & VOSTFR"
-                                        vfUrls.isNotEmpty() -> "VF"
-                                        vostfrUrls.isNotEmpty() -> "VOSTFR"
-                                        else -> null
-                                    }
-                                    url = epUrls.joinToString(",")
-                                }
-                            )
-                        }
-                    }
+                for (key in keys) {
+                    val hosters = seriesHosters(pageUrl, data, key)
+                    if (hosters.isEmpty()) continue
+                    episodeList.add(
+                        SEpisode.create().apply {
+                            name = "?pisode $key"
+                            episode_number = key.toFloat()
+                            scanlator = hosterLanguages(hosters)
+                            url = pageUrl.pathWithQuery() + "#$SERIES_EPISODE_FRAGMENT$key"
+                        },
+                    )
                 }
             }
         }
 
-        // Fallback: If no episodes were extracted from APIs, check for iframes on the page
         if (episodeList.isEmpty()) {
-            val iframes = iframeUrls(document)
-            if (iframes.isNotEmpty()) {
-                episodeList.add(
-                    SEpisode.create().apply {
-                        name = "Film / Épisode complet"
-                        episode_number = 1F
-                        url = iframes.joinToString(",")
-                    }
-                )
-            } else {
-                episodeList.add(
-                    SEpisode.create().apply {
-                        name = "Épisode complet"
-                        episode_number = 1F
-                        url = pageUrl.pathWithQuery()
-                    }
-                )
-            }
+            episodeList.add(
+                SEpisode.create().apply {
+                    name = if (iframeUrls(document).isEmpty()) "?pisode complet" else "Film / ?pisode complet"
+                    episode_number = 1F
+                    url = pageUrl.pathWithQuery()
+                },
+            )
         }
 
         return episodeList.sortedBy { it.episode_number }
     }
+
+    private fun filmDataElement(document: Document): Element? = document.selectFirst("#film-data")
+        ?: document.selectFirst("div[data-newsid]:has(.f-player)")
+
+    private fun seriesDataElement(document: Document): Element? = document.selectFirst("#serie-data")
+        ?: document.selectFirst("div[data-newsid]:has(.player-serie)")
+
+    private fun newsId(document: Document, pageUrl: HttpUrl, data: Element?): String? = sequenceOf(
+        data?.attr("data-newsid"),
+        pageUrl.queryParameter("newsid"),
+        document.selectFirst("[data-newsid]")?.attr("data-newsid"),
+        document.selectFirst("input[name=news_id]")?.attr("value"),
+    ).filterNotNull().firstOrNull { it.toLongOrNull() != null }
+
+    private fun hosterLanguages(hosters: List<Hoster>): String? {
+        val hasVf = hosters.any { it.hosterName.startsWith("(VF)") }
+        val hasVostfr = hosters.any { it.hosterName.startsWith("(VOSTFR)") }
+        return when {
+            hasVf && hasVostfr -> "VF & VOSTFR"
+            hasVf -> "VF"
+            hasVostfr -> "VOSTFR"
+            else -> null
+        }
+    }
+
+    private fun movieHosters(pageUrl: HttpUrl, newsId: String): List<Hoster> {
+        val apiUrl = pageUrl.resolve("/engine/ajax/film_api.php")?.newBuilder()
+            ?.addQueryParameter("id", newsId)
+            ?.build() ?: return emptyList()
+        val players = loadPlayerData(pageUrl, apiUrl)?.optJSONObject("players") ?: return emptyList()
+
+        return buildList<Hoster> {
+            for (key in players.keys()) {
+                if (key == "premium") continue
+                val player = players.optJSONObject(key) ?: continue
+                val name = mapPlayerKeyToName(key)
+                val vfUrl = sequenceOf("vff", "vf", "default", "vfq")
+                    .mapNotNull { resolvePlayerUrl(pageUrl, player.opt(it) as? String) }
+                    .firstOrNull()
+                vfUrl?.let { add(Hoster(hosterUrl = it, hosterName = "(VF) $name")) }
+                resolvePlayerUrl(pageUrl, player.opt("vostfr") as? String)?.let {
+                    add(Hoster(hosterUrl = it, hosterName = "(VOSTFR) $name"))
+                }
+            }
+        }.sortedByDescending { it.hosterName.startsWith("(VF)") }
+    }
+
+    private fun seriesPlayerData(pageUrl: HttpUrl, newsId: String): JSONObject? {
+        val apiUrl = pageUrl.resolve("/ep-data.php")?.newBuilder()
+            ?.addQueryParameter("id", newsId)
+            ?.addQueryParameter("format", "js")
+            ?.build() ?: return null
+        return loadPlayerData(pageUrl, apiUrl)
+    }
+
+    private fun seriesHosters(pageUrl: HttpUrl, data: JSONObject, key: String): List<Hoster> = buildList {
+        for (language in listOf("vf", "vostfr")) {
+            val players = data.optJSONObject(language)?.optJSONObject(key) ?: continue
+            for (player in players.keys()) {
+                if (player == "premium") continue
+                val url = resolvePlayerUrl(pageUrl, players.opt(player) as? String) ?: continue
+                val name = mapPlayerKeyToName(player)
+                add(Hoster(hosterUrl = url, hosterName = "(${language.uppercase()}) $name"))
+            }
+        }
+    }
+
+    private fun loadPlayerData(pageUrl: HttpUrl, apiUrl: HttpUrl): JSONObject? = try {
+        val apiHeaders = headers.newBuilder().set("Referer", pageUrl.toString()).build()
+        client.newCall(GET(apiUrl.toString(), apiHeaders)).execute().use { response ->
+            if (response.isSuccessful) JSONObject(response.body.string()) else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun resolvePlayerUrl(pageUrl: HttpUrl, value: String?): String? =
+        value?.trim()?.takeIf { it.isNotEmpty() }?.let { pageUrl.resolve(it)?.toString() }
 
     private fun HttpUrl.pathWithQuery(): String = encodedPath + (encodedQuery?.let { "?$it" } ?: "")
 
@@ -413,39 +366,67 @@ class FrenchStream : AnimeDomainSource() {
     // ============================ Video Links =============================
 
     override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
-        val entries = if (episode.url.startsWith("/") && !episode.url.startsWith("//")) {
-            try {
-                client.newCall(GET("$baseUrl${episode.url}", headers)).execute().use { response ->
-                    if (response.isSuccessful) iframeUrls(response.asJsoup()) else emptyList()
-                }
-            } catch (_: Exception) {
-                emptyList()
-            }
-        } else {
-            episode.url.split(",").filter { it.isNotBlank() }
+        val savedUrl = episode.url
+        val origin = baseUrl.toHttpUrlOrNull()
+        val pageUrl = when {
+            savedUrl.startsWith("/") && !savedUrl.startsWith("//") -> origin?.resolve(savedUrl)
+            '|' !in savedUrl && ',' !in savedUrl -> savedUrl.toHttpUrlOrNull()?.takeIf { it.host == origin?.host }
+            else -> null
         }
-
-        val hosters = entries.mapNotNull { entry ->
-            val (name, url) = if (entry.contains("|")) {
-                val parts = entry.split("|", limit = 2)
-                parts[0] to parts[1]
-            } else {
-                guessHosterName(entry) to entry
-            }
-            val playerUrl = url.trim().let { if (it.startsWith("//")) "https:$it" else it }
-                .toHttpUrlOrNull() ?: return@mapNotNull null
-            Hoster(
-                hosterUrl = playerUrl.toString(),
-                hosterName = name,
-            )
+        val hosters = if (pageUrl != null) {
+            pageHosters(pageUrl, episode.name == MOVIE_EPISODE_NAME)
+        } else {
+            savedUrl.split(",").mapNotNull(::parseHoster)
         }
 
         val prefVoice = preferences.getString(PREF_VOICES_KEY, PREF_VOICES_DEFAULT) ?: PREF_VOICES_DEFAULT
         return when (prefVoice) {
-            "vostfr" -> hosters.sortedByDescending { it.hosterName.contains("VOSTFR") }
-            "vf" -> hosters.sortedByDescending { it.hosterName.contains("VF") }
+            "vostfr" -> hosters.sortedByDescending { it.hosterName.startsWith("(VOSTFR)") }
+            "vf" -> hosters.sortedByDescending { it.hosterName.startsWith("(VF)") }
             else -> hosters
         }
+    }
+
+    private fun pageHosters(url: HttpUrl, isMovie: Boolean): List<Hoster> {
+        val episodeKey = url.fragment?.takeIf { it.startsWith(SERIES_EPISODE_FRAGMENT) }
+            ?.removePrefix(SERIES_EPISODE_FRAGMENT)
+            ?.takeIf { it.toIntOrNull() != null }
+        val requestUrl = url.newBuilder().fragment(null).build()
+        val page = try {
+            client.newCall(GET(requestUrl.toString(), headers)).execute().use { response ->
+                if (!response.isSuccessful) return emptyList()
+                response.request.url to response.asJsoup()
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+
+        val (pageUrl, document) = page
+        if (episodeKey != null) {
+            val newsId = newsId(document, pageUrl, seriesDataElement(document)) ?: return emptyList()
+            val data = seriesPlayerData(pageUrl, newsId) ?: return emptyList()
+            return seriesHosters(pageUrl, data, episodeKey)
+        }
+
+        val filmData = filmDataElement(document)
+        if (filmData != null || isMovie) {
+            val newsId = newsId(document, pageUrl, filmData)
+            if (newsId != null) {
+                val hosters = movieHosters(pageUrl, newsId)
+                if (hosters.isNotEmpty()) return hosters
+            }
+        }
+        return iframeUrls(document).mapNotNull(::parseHoster)
+    }
+
+    private fun parseHoster(entry: String): Hoster? {
+        val parts = entry.split("|", limit = 2)
+        val url = parts.last().trim()
+        val playerUrl = (if (url.startsWith("//")) "https:$url" else url).toHttpUrlOrNull() ?: return null
+        return Hoster(
+            hosterUrl = playerUrl.toString(),
+            hosterName = if (parts.size == 2) parts.first() else guessHosterName(playerUrl.toString()),
+        )
     }
 
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
@@ -457,9 +438,10 @@ class FrenchStream : AnimeDomainSource() {
                 internalData = hoster.internalData,
                 lazy = hoster.lazy,
             )
-            val extractor = extractorList.firstOrNull {
-                it.name.equals(hoster.hosterName, ignoreCase = true) || it.supportsUrl(resolvedUrl) || it.supportsUrl(hoster.hosterUrl)
-            }
+            val hosterName = hoster.hosterName.removePrefix("(VF) ").removePrefix("(VOSTFR) ")
+            val extractor = extractorList.firstOrNull { it.supportsUrl(resolvedUrl) }
+                ?: extractorList.firstOrNull { it.supportsUrl(hoster.hosterUrl) }
+                ?: extractorList.firstOrNull { it.name.equals(hosterName, ignoreCase = true) }
             extractor?.videosFromHoster(resolvedHoster)?.map {
                 it.copy(preferred = isPreferred(hoster, it))
             } ?: emptyList()
@@ -506,8 +488,7 @@ class FrenchStream : AnimeDomainSource() {
             return url
         }
         return try {
-            val response = client.newCall(GET(url, headers)).execute()
-            response.request.url.toString()
+            client.newCall(GET(url, headers)).execute().use { it.request.url.toString() }
         } catch (_: Exception) {
             url
         }
@@ -594,6 +575,8 @@ class FrenchStream : AnimeDomainSource() {
 
     companion object {
         private const val DEFAULT_DOMAIN = "https://french-stream.net"
+        private const val MOVIE_EPISODE_NAME = "Film complet"
+        private const val SERIES_EPISODE_FRAGMENT = "episode="
         private const val PREF_VOICES_KEY = "preferred_voices"
         private const val PREF_VOICES_DEFAULT = "vf"
     }
