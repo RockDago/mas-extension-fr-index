@@ -9,10 +9,12 @@ import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.lib.cloudflareinterceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.lib.doodextractor.DoodExtractor
 import eu.kanade.tachiyomi.lib.filemoonextractor.FilemoonExtractor
+import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.lib.sibnetextractor.SibnetExtractor
 import eu.kanade.tachiyomi.lib.streamwishextractor.StreamWishExtractor
 import eu.kanade.tachiyomi.lib.uqloadextractor.UqloadExtractor
@@ -29,8 +31,10 @@ import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -62,10 +66,66 @@ class FrenchStream : AnimeDomainSource() {
 
     private class FilemoonWrapper(private val client: OkHttpClient) : Extractor() {
         override val name = "Filemoon"
-        override val supportedUrls = listOf("filemoon.sx", "filemoon.to", "filemoon.nl", "mxzhxco8dft.com", "kokoflix.lol", "trakx.lol")
+        override val supportedUrls = listOf(
+            "filemoon.sx",
+            "filemoon.to",
+            "filemoon.nl",
+            "mxzhxco8dft.com",
+            "kokoflix.lol",
+            "trakx.lol",
+            "vidara.to",
+            "giobeqw.com",
+            "ogbnequ.store",
+        )
         private val extractor by lazy { FilemoonExtractor(client) }
+        private val playlistUtils by lazy { PlaylistUtils(client) }
         override fun videosFromHoster(hoster: Hoster): List<Video> {
+            val vidaraVideos = extractVidaraVideos(hoster)
+            if (vidaraVideos.isNotEmpty()) return vidaraVideos
             return extractor.videosFromUrl(hoster.hosterUrl, "${hoster.hosterName} - ")
+        }
+
+        private fun extractVidaraVideos(hoster: Hoster): List<Video> {
+            val httpUrl = hoster.hosterUrl.toHttpUrlOrNull() ?: return emptyList()
+            val filecode = httpUrl.pathSegments.lastOrNull()?.takeIf { it.isNotBlank() } ?: return emptyList()
+            if (!httpUrl.encodedPath.contains("/e/")) return emptyList()
+
+            return try {
+                val origin = "${httpUrl.scheme}://${httpUrl.host}"
+                val payload = JSONObject()
+                    .put("filecode", filecode)
+                    .put("device", "web")
+                    .toString()
+                    .toRequestBody("application/json; charset=utf-8".toMediaType())
+                val apiHeaders = Headers.Builder()
+                    .add("Referer", hoster.hosterUrl)
+                    .add("Origin", origin)
+                    .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                    .build()
+                val json = client.newCall(POST("$origin/api/stream", apiHeaders, payload)).execute().use { res ->
+                    if (!res.isSuccessful) return emptyList()
+                    JSONObject(res.body.string())
+                }
+                val streamingUrl = json.optString("streaming_url").takeIf { it.startsWith("http") }
+                    ?: return emptyList()
+                val subtitleTracks = buildList {
+                    val subs = json.optJSONArray("subtitles") ?: return@buildList
+                    for (i in 0 until subs.length()) {
+                        val sub = subs.optJSONObject(i) ?: continue
+                        val file = sub.optString("file_path").takeIf { it.startsWith("http") } ?: continue
+                        val label = sub.optString("label").ifBlank { sub.optString("language", "Sub") }
+                        add(Track(file, label))
+                    }
+                }
+                playlistUtils.extractFromHls(
+                    streamingUrl,
+                    referer = "$origin/",
+                    subtitleList = subtitleTracks,
+                    videoNameGen = { "${hoster.hosterName} - $it" },
+                )
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
     }
 
@@ -255,7 +315,7 @@ class FrenchStream : AnimeDomainSource() {
                     if (hosters.isEmpty()) continue
                     episodeList.add(
                         SEpisode.create().apply {
-                            name = "?pisode $key"
+                            name = "Épisode $key"
                             episode_number = key.toFloat()
                             scanlator = hosterLanguages(hosters)
                             url = pageUrl.pathWithQuery() + "#$SERIES_EPISODE_FRAGMENT$key"
@@ -268,7 +328,7 @@ class FrenchStream : AnimeDomainSource() {
         if (episodeList.isEmpty()) {
             episodeList.add(
                 SEpisode.create().apply {
-                    name = if (iframeUrls(document).isEmpty()) "?pisode complet" else "Film / ?pisode complet"
+                    name = if (iframeUrls(document).isEmpty()) "Épisode complet" else "Film / Épisode complet"
                     episode_number = 1F
                     url = pageUrl.pathWithQuery()
                 },
@@ -338,7 +398,7 @@ class FrenchStream : AnimeDomainSource() {
             for (player in players.keys()) {
                 if (player == "premium") continue
                 val url = resolvePlayerUrl(pageUrl, players.opt(player) as? String) ?: continue
-                val name = mapPlayerKeyToName(player)
+                val name = mapPlayerKeyToName(player, url)
                 add(Hoster(hosterUrl = url, hosterName = "(${language.uppercase()}) $name"))
             }
         }
@@ -452,13 +512,14 @@ class FrenchStream : AnimeDomainSource() {
 
     override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
 
-    private fun mapPlayerKeyToName(key: String): String {
+    private fun mapPlayerKeyToName(key: String, url: String? = null): String {
         return when (key.lowercase()) {
             "vidzy" -> "Vidzy"
             "uqload" -> "Uqload"
             "voe" -> "VOE"
             "filmoon", "filemoon" -> "Filemoon"
-            "dood", "doodstream", "netu" -> "Doodstream"
+            "dood", "doodstream" -> "Doodstream"
+            "netu" -> if (url != null) guessHosterName(url) else "Doodstream"
             "streamwish" -> "StreamWish"
             "vidmoly" -> "VidMoly"
             "sibnet" -> "Sibnet"
@@ -473,7 +534,7 @@ class FrenchStream : AnimeDomainSource() {
             "vidzy" in lower -> "Vidzy"
             "uqload" in lower -> "Uqload"
             "voe" in lower || "osaka_go" in lower || "susanexpectcare" in lower -> "VOE"
-            "filemoon" in lower || "grandline_go" in lower || "mxzhxco" in lower -> "Filemoon"
+            "filemoon" in lower || "grandline_go" in lower || "mxzhxco" in lower || "vidara" in lower || "giobeqw" in lower || "ogbnequ" in lower -> "Filemoon"
             "dood" in lower || "tokyo_go" in lower || "playmogo" in lower -> "Doodstream"
             "streamwish" in lower || "wishembed" in lower || "mwish" in lower || "strwish" in lower -> "StreamWish"
             "vidmoly" in lower -> "VidMoly"
