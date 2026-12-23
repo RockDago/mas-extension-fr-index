@@ -42,7 +42,8 @@ class AnimeSama : AnimeDomainSource() {
     override val supportsLatest = true
 
     override var baseUrl by LazyMutable {
-        preferences.getString(PREF_DOMAIN_KEY, DEFAULT_DOMAIN)?.takeIf { it.isNotBlank() } ?: DEFAULT_DOMAIN
+        val saved = preferences.getString(PREF_DOMAIN_KEY, DEFAULT_DOMAIN)?.takeIf { it.isNotBlank() } ?: DEFAULT_DOMAIN
+        if (saved.trimEnd('/') == OLD_DOMAIN) DEFAULT_DOMAIN else saved
     }
 
     private val json: Json by injectLazy()
@@ -588,7 +589,8 @@ class AnimeSama : AnimeDomainSource() {
     }
 
     companion object {
-        private const val DEFAULT_DOMAIN = "https://anime-sama.to"
+        private const val OLD_DOMAIN = "https://anime-sama.to"
+        private const val DEFAULT_DOMAIN = "https://anime-sama.tv"
 
         private val VOICES = arrayOf(
             "Toujours VF si disponible (sinon VOSTFR)",
